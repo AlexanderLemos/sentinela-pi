@@ -1,0 +1,628 @@
+#!/usr/bin/env python3
+"""sentinela-relatorio - gera um relatorio HTML (graficos + tabelas) a partir dos CSV do sentinela-pi.
+
+Uso:
+  sentinela-relatorio                      # hoje -> relatorios/relatorio_<host>_<dia>.html
+  sentinela-relatorio --dias 2             # ontem e hoje: UM ARQUIVO POR DIA
+  sentinela-relatorio --de 2026-12-15 --ate 2026-12-16          (um por dia)
+  sentinela-relatorio --dias 2 --junto     # os dias juntos num relatorio so
+  sentinela-relatorio --pendentes          # gera os dias que faltam (o sentinela-pi faz isso sozinho)
+  sentinela-relatorio --host pi-portaria --saida /caminho/relatorio.html
+  sentinela-relatorio --inicio "2026-12-17 06:30" --fim "2026-12-17 15:00"   # so esse intervalo
+O sentinela-pi gera sozinho o relatorio de cada dia: na virada do dia (o dia que terminou), ao ligar
+(dias que ficaram faltando) e ao voltar de um desligamento real (o dia em que desligou).
+O arquivo abre em qualquer navegador, sem internet.
+"""
+import argparse
+import csv
+import html
+import json
+import os
+import re
+import socket
+import sys
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+
+def conf_value(name, default):
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in Path('/etc/default/sentinela-pi').read_text().splitlines():
+            if line.strip().startswith(name + '='):
+                v = line.split('=', 1)[1].strip()
+                if v:
+                    return v
+    except OSError:
+        pass
+    return default
+
+
+LOG_DIR = Path(conf_value('LOG_DIR', str(Path.home() / 'sentinela_logs')))
+TEMP_ALERT = float(conf_value('TEMP_ALERT', '80'))
+INTERVAL = float(conf_value('INTERVAL', '10'))
+DEFAULT_HOST = re.sub(r'[^A-Za-z0-9._-]', '_', socket.gethostname())
+
+
+
+def fnum(row, key):
+    v = (row.get(key) or '').strip().replace(',', '.')
+    if not v:
+        return None
+    try:
+        return float(v)
+    except ValueError:
+        return None
+
+
+def files_for(host, day, kind=''):
+    d = day.isoformat()
+    if kind:
+        return sorted(LOG_DIR.glob(f'sentinela_{host}_{d}_{kind}.csv'))
+    out = sorted(p for p in LOG_DIR.glob(f'sentinela_{host}_{d}*.csv')
+                 if not p.name.endswith(('_eventos.csv', '_docker.csv')))
+    return out
+
+
+def read_csv(paths):
+    rows = []
+    for p in paths:
+        try:
+            with open(p, encoding='utf-8') as f:
+                rows += list(csv.DictReader(f, delimiter=';'))
+        except (OSError, csv.Error) as exc:
+            print(f'aviso: nao consegui ler {p}: {exc}', file=sys.stderr)
+    return rows
+
+
+def parse_ts(s):
+    try:
+        return datetime.strptime(s, '%Y-%m-%d %H:%M:%S')
+    except (TypeError, ValueError):
+        return None
+
+
+STOP_KINDS = ('REINICIO', 'DESLIGAMENTO')
+# categoria -> (texto, gravidade: normal | off | crit)
+CAUSES = {
+    'ocioso': ('Reinício automático (ocioso-pi, sem uso)', 'normal'),
+    'reinicio-terminal': ('Reiniciada pelo terminal', 'normal'),
+    'reinicio-sistema': ('Reiniciada pelo menu da tela', 'normal'),
+    'desligamento-terminal': ('Desligada pelo terminal', 'off'),
+    'desligamento-sistema': ('Desligada pelo menu Desligar da tela', 'off'),
+    'encerrada': ('Desligada/reiniciada normalmente (origem não identificada)', 'normal'),
+    'queda-energia': ('QUEDA DE ENERGIA / tomada puxada', 'crit'),
+    'travamento': ('TRAVOU (watchdog reiniciou)', 'crit'),
+    'sem-encerramento': ('Desligou SEM ENCERRAR (energia ou travamento)', 'crit'),
+    '?': ('Não identificado', 'normal'),
+}
+
+
+def stop_info(ev):
+    """Categoria, hora em que parou e hora em que ligou de um evento REINICIO/DESLIGAMENTO
+    (formato '[cat] texto | parou X | ligou Y')."""
+    det = ev.get('detalhe') or ''
+    m = re.match(r'\[([a-z-]+)\]', det)
+    if m:
+        cat = m.group(1)
+    else:
+        cat = '?'
+    parou = re.search(r'parou (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', det)
+    ligou = re.search(r'ligou (\d{4}-\d\d-\d\d \d\d:\d\d:\d\d)', det)
+    return (cat if cat in CAUSES else '?', parse_ts(parou.group(1)) if parou else None,
+            parse_ts(ligou.group(1)) if ligou else None)
+
+
+def event_time(ev):
+    ts = parse_ts(ev.get('data_hora'))
+    if ev.get('tipo') in STOP_KINDS:
+        return stop_info(ev)[1] or ts
+    return ts
+
+
+def build(host, d0, d1, t0=None, t1=None):
+    days = [d0 + timedelta(days=i) for i in range((d1 - d0).days + 1)]
+    rows, events, docker = [], [], []
+    for d in days:
+        rows += read_csv(files_for(host, d))
+        docker += read_csv(files_for(host, d, 'docker'))
+    for d in days + [d1 + timedelta(days=1)]:
+        events += read_csv(files_for(host, d, 'eventos'))
+    lo = t0 or datetime.combine(d0, datetime.min.time())
+    hi = t1 or datetime.combine(d1, datetime.max.time())
+
+    def inside(ts):
+        return ts is not None and lo <= ts <= hi
+    pts = []
+    for r in rows:
+        ts = parse_ts(r.get('data_hora'))
+        if inside(ts):
+            pts.append((ts, r))
+    pts.sort(key=lambda x: x[0])
+    events = [e for e in events if inside(event_time(e))]
+    events.sort(key=event_time)
+    docker = [r for r in docker if inside(parse_ts(r.get('data_hora')))]
+    return pts, events, docker
+
+
+def stops(pts, events):
+    """Cada parada da placa no periodo: quando parou, quando ligou, quanto tempo e como.
+    Vem das leituras (o uptime volta a zero) + dos eventos (o motivo)."""
+    evs = [(stop_info(e), e) for e in events if e.get('tipo') in STOP_KINDS]
+    used = set()
+    out = []
+
+    def match(parou, seen):
+        for i, ((cat, p, lg), e) in enumerate(evs):
+            ts = p or parse_ts(e.get('data_hora'))
+            if i not in used and ts and parou - timedelta(minutes=3) <= ts <= seen + timedelta(minutes=10):
+                used.add(i)
+                return cat, e
+        return '?', None
+    prev = None
+    for ts, r in pts:
+        up = fnum(r, 'uptime_s')
+        if up is None:
+            continue
+        if prev is not None and up < prev[1]:
+            ligou = ts - timedelta(seconds=up)
+            cat, e = match(prev[0], ts)
+            out.append({'parou': prev[0], 'ligou': ligou, 'cat': cat,
+                        'det': (e or {}).get('detalhe', '')})
+        prev = (ts, up)
+    for i, ((cat, p, lg), e) in enumerate(evs):  # ex.: o desligamento que fechou a operacao
+        if i not in used and p:
+            out.append({'parou': p, 'ligou': lg, 'cat': cat, 'det': e.get('detalhe', '')})
+    out.sort(key=lambda x: x['parou'])
+    return out
+
+
+def summarize(pts, stop_list=None):
+    def col(k):
+        return [v for v in (fnum(r, k) for _, r in pts) if v is not None]
+    temps, cpus, rams, freqs = col('temp_max_c'), col('cpu_pct'), col('ram_pct'), col('freq_min_mhz')
+    thr = sum(col('throttle_s'))
+    reboots = []
+    prev = None
+    for ts, r in pts:
+        up = fnum(r, 'uptime_s')
+        if prev is not None and up is not None and up < prev[1]:
+            reboots.append(ts)
+        if up is not None:
+            prev = (ts, up)
+    alerts = {}
+    for _, r in pts:
+        for a in (r.get('estado') or 'OK').split():
+            if a != 'OK':
+                alerts[a] = alerts.get(a, 0) + 1
+    gaps = 0
+    for (a, _), (b, _) in zip(pts, pts[1:]):
+        if (b - a).total_seconds() > INTERVAL * 6:
+            gaps += 1
+    return {
+        'inicio': pts[0][0] if pts else None, 'fim': pts[-1][0] if pts else None, 'n': len(pts),
+        'temp_max': max(temps) if temps else None,
+        'temp_med': sum(temps) / len(temps) if temps else None,
+        'cpu_med': sum(cpus) / len(cpus) if cpus else None, 'cpu_max': max(cpus) if cpus else None,
+        'ram_max': max(rams) if rams else None, 'freq_min': min(freqs) if freqs else None,
+        'thr_s': thr, 'reboots': reboots, 'alerts': alerts, 'gaps': gaps, 'stops': stop_list or [],
+        'model_cols': {k: bool(col(k)) for k in ('fan_rpm', 'fonte_v', 'ssd_temp_c', 'wifi_dbm')},
+    }
+
+
+def hourly(pts):
+    hours = {}
+    for ts, r in pts:
+        hours.setdefault(ts.strftime('%Y-%m-%d %H:00'), []).append(r)
+    out = []
+    for h, rs in sorted(hours.items()):
+        def agg(k, fn):
+            v = [x for x in (fnum(r, k) for r in rs) if x is not None]
+            return fn(v) if v else None
+        al = {}
+        for r in rs:
+            for a in (r.get('estado') or 'OK').split():
+                if a != 'OK':
+                    al[a] = al.get(a, 0) + 1
+        out.append({'hora': h, 'n': len(rs), 'cpu': agg('cpu_pct', lambda v: sum(v) / len(v)),
+                    'cpu_max': agg('cpu_pct', max), 'temp_max': agg('temp_max_c', max),
+                    'freq_min': agg('freq_min_mhz', min), 'ram_max': agg('ram_pct', max),
+                    'thr': agg('throttle_s', sum) or 0,
+                    'alertas': ', '.join(f'{k} x{v}' for k, v in sorted(al.items()))})
+    return out
+
+
+def series(pts, max_points=1500):
+    """Reduz para no maximo max_points por serie, preservando picos (max/min por balde)."""
+    spec = [('temp', 'temp_max_c', max), ('cpu', 'cpu_pct', lambda v: sum(v) / len(v)),
+            ('freq', 'freq_min_mhz', min), ('ram', 'ram_pct', max),
+            ('rx', 'rede_rx_kbs', max), ('tx', 'rede_tx_kbs', max),
+            ('rd', 'disco_leitura_kbs', max), ('wr', 'disco_escrita_kbs', max),
+            ('fonte', 'fonte_v', min), ('fan', 'fan_rpm', min), ('wifi', 'wifi_dbm', min),
+            ('ssd', 'ssd_temp_c', max)]
+    if not pts:
+        return {'t': []}
+    step = max(1, -(-len(pts) // max_points))
+    out = {'t': []}
+    for k, *_ in spec:
+        out[k] = []
+    i = 0
+    while i < len(pts):
+        chunk = pts[i:i + step]
+        # nao junta pontos de lados diferentes de um buraco (maquina desligada)
+        cut = len(chunk)
+        for j in range(1, len(chunk)):
+            if (chunk[j][0] - chunk[j - 1][0]).total_seconds() > INTERVAL * 6:
+                cut = j
+                break
+        chunk = chunk[:cut]
+        out['t'].append(int(chunk[-1][0].timestamp() * 1000))
+        for k, src, fn in spec:
+            v = [x for x in (fnum(r, src) for _, r in chunk) if x is not None]
+            out[k].append(round(fn(v), 2) if v else None)
+        i += cut
+        if i < len(pts) and (pts[i][0] - chunk[-1][0]).total_seconds() > INTERVAL * 6:
+            out['t'].append(int((chunk[-1][0] + timedelta(seconds=INTERVAL)).timestamp() * 1000))
+            for k, *_ in spec:
+                out[k].append(None)  # quebra a linha no periodo sem dados
+    return out
+
+
+def stop_breakdown(st):
+    short = {'ocioso': 'ocioso-pi', 'reinicio-terminal': 'reinício terminal',
+             'reinicio-sistema': 'reinício menu', 'desligamento-terminal': 'desligada terminal',
+             'desligamento-sistema': 'desligada menu', 'encerrada': 'normal', 'queda-energia': 'queda de energia',
+             'travamento': 'travamento', 'sem-encerramento': 'sem encerrar', '?': 'não identificado'}
+    cnt = {}
+    for x in st:
+        cnt[x['cat']] = cnt.get(x['cat'], 0) + 1
+    return ' · '.join(f'{short[k]} {v}' for k, v in sorted(cnt.items(), key=lambda kv: -kv[1]))
+
+
+def fmt(v, f='{:.1f}', unit=''):
+    return '-' if v is None else f.format(v) + unit
+
+
+def dur(sec):
+    sec = int(sec or 0)
+    h, rem = divmod(sec, 3600)
+    m, s = divmod(rem, 60)
+    return f'{h}h {m:02d}min' if h else (f'{m}min {s:02d}s' if m else f'{s}s')
+
+
+def render(host, d0, d1, pts, events, docker, t0=None, t1=None):
+    st = stops(pts, events)
+    sm = summarize(pts, st)
+    hrs = hourly(pts)
+    data = series(pts)
+    e = html.escape
+    if t0:
+        period = f'{t0:%d/%m/%Y %H:%M} a {t1:%d/%m/%Y %H:%M}'
+    else:
+        period = d0.strftime('%d/%m/%Y') + ('' if d0 == d1 else ' a ' + d1.strftime('%d/%m/%Y'))
+    if not t0 and d0 == d1 == date.today():
+        period += ' (dia em andamento: dados até ' + (pts[-1][0].strftime('%H:%M') if pts else 'agora') + ')'
+    covered = (sm['fim'] - sm['inicio']).total_seconds() if sm['inicio'] else 0
+    alerts_txt = ', '.join(f'{k} ({v})' for k, v in sorted(sm['alerts'].items(), key=lambda x: -x[1])) or 'nenhum'
+
+    tiles = [
+        ('Período coberto', dur(covered), f"{sm['n']} leituras"),
+        ('Temperatura máxima', fmt(sm['temp_max'], '{:.1f}', ' °C'), f"média {fmt(sm['temp_med'], '{:.1f}', ' °C')}"),
+        ('CPU', fmt(sm['cpu_med'], '{:.1f}', ' %'), f"média · pico {fmt(sm['cpu_max'], '{:.0f}', ' %')}"),
+        ('Tempo em throttling', dur(sm['thr_s']), 'CPU limitada por calor/energia'),
+        ('Desligamentos e reinícios', str(len(st)), stop_breakdown(st) or f"{sm['gaps']} intervalo(s) sem dados"),
+        ('RAM máxima', fmt(sm['ram_max'], '{:.1f}', ' %'), f"freq. mínima {fmt(sm['freq_min'], '{:.0f}', ' MHz')}"),
+    ]
+    tiles_html = ''.join(
+        f'<div class="tile"><div class="tl">{e(a)}</div><div class="tv">{e(b)}</div><div class="ts">{e(c)}</div></div>'
+        for a, b, c in tiles)
+
+    sev_color = {'crit': 'var(--crit)', 'off': 'var(--s1)', 'normal': 'var(--ink2)'}
+    st_rows = ''
+    for x in st:
+        label, sev = CAUSES[x['cat']]
+        ligou = f'{x["ligou"]:%d/%m %H:%M:%S}' if x['ligou'] else '-'
+        parada = dur((x['ligou'] - x['parou']).total_seconds()) if x['ligou'] and x['ligou'] > x['parou'] else '-'
+        quem = re.search(r'\((".*?)\)', x['det'])
+        st_rows += (f'<tr><td>{x["parou"]:%d/%m %H:%M:%S}</td><td>{ligou}</td><td class="n">{parada}</td>'
+                    f'<td><b style="color:{sev_color[sev]}">{e(label)}</b>'
+                    f'{"<br><span class=note>" + e(quem.group(1)) + "</span>" if quem else ""}</td></tr>')
+    st_rows = st_rows or '<tr><td colspan="4">Nenhum desligamento ou reinício no período.</td></tr>'
+    ev_rows = ''.join(
+        f'<tr><td>{e(x.get("data_hora", ""))}</td><td>{e(x.get("tipo", ""))}</td><td>{e(x.get("detalhe", ""))}</td></tr>'
+        for x in events) or '<tr><td colspan="3">Nenhum evento registrado.</td></tr>'
+    hr_rows = ''.join(
+        f'<tr><td>{e(h["hora"])}</td><td class="n">{h["n"]}</td><td class="n">{fmt(h["cpu"])}</td>'
+        f'<td class="n">{fmt(h["cpu_max"], "{:.0f}")}</td><td class="n">{fmt(h["temp_max"])}</td>'
+        f'<td class="n">{fmt(h["freq_min"], "{:.0f}")}</td><td class="n">{fmt(h["ram_max"])}</td>'
+        f'<td class="n">{dur(h["thr"])}</td><td>{e(h["alertas"] or "-")}</td></tr>' for h in hrs)
+
+    dk = {}
+    for r in docker:
+        name = r.get('container', '?')
+        d = dk.setdefault(name, {'cpu': [], 'ram': 0.0})
+        c, m = fnum(r, 'cpu_pct_total'), fnum(r, 'ram_mb')
+        if c is not None:
+            d['cpu'].append(c)
+        if m is not None:
+            d['ram'] = max(d['ram'], m)
+    dk_rows = ''.join(
+        f'<tr><td>{e(n)}</td><td class="n">{fmt(sum(d["cpu"]) / len(d["cpu"]) if d["cpu"] else None, "{:.2f}")}</td>'
+        f'<td class="n">{fmt(max(d["cpu"]) if d["cpu"] else None, "{:.2f}")}</td><td class="n">{d["ram"]:.0f}</td></tr>'
+        for n, d in sorted(dk.items(), key=lambda kv: -(sum(kv[1]['cpu']) / len(kv[1]['cpu']) if kv[1]['cpu'] else 0)))
+    docker_html = (f'<h2>Containers Docker</h2><div class="tw"><table><thead><tr><th>Container</th>'
+                   f'<th class="n">CPU média %</th><th class="n">CPU pico %</th><th class="n">RAM máx. MB</th></tr></thead>'
+                   f'<tbody>{dk_rows}</tbody></table></div><p class="note">CPU em % do processador inteiro (todos os núcleos).</p>'
+                   if dk else '')
+
+    charts = [
+        {'id': 'temp', 'title': 'Temperatura do processador (máxima de cada intervalo)', 'unit': '°C',
+         'series': [{'k': 'temp', 'name': 'Temperatura'}], 'threshold': TEMP_ALERT, 'thLabel': f'alerta {TEMP_ALERT:g} °C'},
+        {'id': 'cpu', 'title': 'Uso de CPU (média dos núcleos)', 'unit': '%', 'max': 100,
+         'series': [{'k': 'cpu', 'name': 'CPU'}]},
+        {'id': 'freq', 'title': 'Frequência da CPU (mínima de cada intervalo; quedas = throttling ou ociosidade)',
+         'unit': 'MHz', 'series': [{'k': 'freq', 'name': 'Frequência'}]},
+        {'id': 'ram', 'title': 'Memória RAM usada', 'unit': '%', 'max': 100, 'series': [{'k': 'ram', 'name': 'RAM'}]},
+        {'id': 'net', 'title': 'Rede (pico de cada intervalo)', 'unit': 'KB/s',
+         'series': [{'k': 'rx', 'name': 'Recebido'}, {'k': 'tx', 'name': 'Enviado'}]},
+        {'id': 'disk', 'title': 'Disco (pico de cada intervalo)', 'unit': 'KB/s',
+         'series': [{'k': 'rd', 'name': 'Leitura'}, {'k': 'wr', 'name': 'Escrita'}]},
+    ]
+    if sm['model_cols']['wifi_dbm']:
+        charts.append({'id': 'wifi', 'title': 'Sinal do Wi-Fi (mais perto de 0 = melhor)', 'unit': 'dBm',
+                       'series': [{'k': 'wifi', 'name': 'Sinal'}]})
+    if sm['model_cols']['fonte_v']:
+        charts.append({'id': 'fonte', 'title': 'Tensão da fonte 5 V (Pi 5)', 'unit': 'V',
+                       'series': [{'k': 'fonte', 'name': 'Fonte'}], 'threshold': 4.8, 'thLabel': 'mínimo 4,8 V'})
+    if sm['model_cols']['fan_rpm']:
+        charts.append({'id': 'fan', 'title': 'Ventoinha', 'unit': 'rpm', 'series': [{'k': 'fan', 'name': 'Ventoinha'}]})
+    if sm['model_cols']['ssd_temp_c']:
+        charts.append({'id': 'ssd', 'title': 'Temperatura do SSD', 'unit': '°C', 'series': [{'k': 'ssd', 'name': 'SSD'}]})
+
+    payload = json.dumps({'data': data, 'charts': charts,
+                          'reboots': [{'t': int(x['parou'].timestamp() * 1000), 's': CAUSES[x['cat']][1]}
+                                      for x in st]})
+    gen = datetime.now().strftime('%d/%m/%Y %H:%M')
+    no_data = '' if pts else '<p class="empty">Nenhuma leitura encontrada para este período.</p>'
+    return TEMPLATE.replace('%%TITLE%%', e(f'Relatório {host} {period}')).replace('%%STOPS%%', st_rows) \
+        .replace('%%HOST%%', e(host)).replace('%%PERIOD%%', e(period)).replace('%%GEN%%', e(gen)) \
+        .replace('%%TILES%%', tiles_html).replace('%%ALERTS%%', e(alerts_txt)).replace('%%EMPTY%%', no_data) \
+        .replace('%%EVENTS%%', ev_rows).replace('%%HOURS%%', hr_rows).replace('%%DOCKER%%', docker_html) \
+        .replace('%%PAYLOAD%%', payload.replace('</', '<\\/'))
+
+
+TEMPLATE = r'''<!doctype html>
+<html lang="pt-BR"><head><meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>%%TITLE%%</title>
+<style>
+:root{--plane:#f9f9f9;--surface:#ffffff;--ink:#191919;--ink2:#666666;--grid:#e7e7e7;--axis:#c2c2c2;
+--s1:#257de0;--s2:#f47230;--warn:#f2a600;--crit:#dc3c3d;--ring:rgba(11,11,11,.10)}
+@media (prefers-color-scheme:dark){:root{--plane:#0b0b0b;--surface:#191919;--ink:#efefef;--ink2:#9c9c9c;
+--grid:#303030;--axis:#474747;--s1:#338ced;--s2:#e76624;--warn:#fbb315;--crit:#eb6263;--ring:rgba(255,255,255,.10)}}
+*{box-sizing:border-box}
+body{margin:0;background:var(--plane);color:var(--ink);font:14px/1.45 system-ui,-apple-system,"Segoe UI",Roboto,sans-serif}
+main{max-width:1200px;margin:0 auto;padding:24px 16px 48px}
+h1{font-size:22px;margin:0 0 4px}h2{font-size:17px;margin:32px 0 12px}
+.sub{color:var(--ink2);margin:0 0 20px}
+.tiles{display:grid;grid-template-columns:repeat(auto-fit,minmax(170px,1fr));gap:12px}
+.tile{background:var(--surface);border:1px solid var(--ring);border-radius:10px;padding:14px}
+.tl{color:var(--ink2);font-size:12px}.tv{font-size:24px;font-weight:600;font-variant-numeric:tabular-nums;margin:4px 0}
+.ts{color:var(--ink2);font-size:12px}
+.alerts{background:var(--surface);border:1px solid var(--ring);border-radius:10px;padding:12px 14px;margin-top:12px}
+.charts{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,520px),1fr));gap:14px}
+.card{background:var(--surface);border:1px solid var(--ring);border-radius:10px;padding:12px 12px 6px;position:relative}
+.card h3{font-size:13px;font-weight:600;margin:0 0 2px}
+.legend{display:flex;gap:14px;font-size:12px;color:var(--ink2);margin:2px 0 4px;min-height:16px}
+.legend i{display:inline-block;width:12px;height:3px;border-radius:2px;margin-right:5px;vertical-align:middle}
+svg{display:block;width:100%;height:auto;overflow:visible}
+.tip{position:absolute;pointer-events:none;background:var(--surface);border:1px solid var(--ring);border-radius:8px;
+padding:6px 9px;font-size:12px;box-shadow:0 4px 14px rgba(0,0,0,.15);white-space:nowrap;display:none;z-index:2}
+.tip b{font-variant-numeric:tabular-nums}
+.tw{overflow-x:auto;background:var(--surface);border:1px solid var(--ring);border-radius:10px}
+table{border-collapse:collapse;width:100%;font-size:13px}
+th,td{padding:7px 10px;border-bottom:1px solid var(--grid);text-align:left;vertical-align:top}
+th{color:var(--ink2);font-weight:600;position:sticky;top:0;background:var(--surface)}
+td.n,th.n{text-align:right;font-variant-numeric:tabular-nums}
+.note,.empty{color:var(--ink2);font-size:12px}
+</style></head><body><main>
+<h1>Relatório de monitoramento · %%HOST%%</h1>
+<p class="sub">%%PERIOD%% · gerado em %%GEN%% · passe o mouse nos gráficos para ver os valores</p>
+%%EMPTY%%
+<div class="tiles">%%TILES%%</div>
+<div class="alerts"><b>Alertas no período:</b> %%ALERTS%%</div>
+<h2>Gráficos</h2>
+<p class="note">Linhas tracejadas verticais = a Raspberry parou (cinza: reinício normal/ocioso-pi; azul: desligada;
+vermelho: queda de energia, tomada puxada ou travamento). Linha interrompida = período sem dados (desligada).</p>
+<div class="charts" id="charts"></div>
+<h2>Desligamentos e reinícios</h2>
+<div class="tw"><table><thead><tr><th>Parou</th><th>Ligou</th><th class="n">Tempo parada</th><th>Como</th></tr></thead>
+<tbody>%%STOPS%%</tbody></table></div>
+<h2>Eventos</h2>
+<div class="tw"><table><thead><tr><th>Data/hora</th><th>Tipo</th><th>Detalhe</th></tr></thead><tbody>%%EVENTS%%</tbody></table></div>
+<h2>Resumo por hora</h2>
+<div class="tw"><table><thead><tr><th>Hora</th><th class="n">Leituras</th><th class="n">CPU méd. %</th><th class="n">CPU pico %</th>
+<th class="n">Temp. máx. °C</th><th class="n">Freq. mín. MHz</th><th class="n">RAM máx. %</th><th class="n">Throttling</th><th>Alertas</th></tr></thead>
+<tbody>%%HOURS%%</tbody></table></div>
+%%DOCKER%%
+</main>
+<script id="payload" type="application/json">%%PAYLOAD%%</script>
+<script>
+(function(){
+const P=JSON.parse(document.getElementById('payload').textContent);
+const D=P.data, T=D.t; if(!T.length) return;
+const css=n=>getComputedStyle(document.documentElement).getPropertyValue(n).trim();
+const colors=['--s1','--s2'];
+const W=560,H=190,m={l:46,r:12,t:10,b:24};
+const t0=T[0], t1=T[T.length-1]===T[0]?T[0]+1:T[T.length-1];
+const x=t=>m.l+(t-t0)/(t1-t0)*(W-m.l-m.r);
+const pad=n=>String(n).padStart(2,'0');
+const fmtT=t=>{const d=new Date(t);return pad(d.getDate())+'/'+pad(d.getMonth()+1)+' '+pad(d.getHours())+':'+pad(d.getMinutes())};
+const fmtV=v=>v==null?'-':(Math.abs(v)>=100?v.toFixed(0):v.toFixed(1)).replace('.',',');
+function nice(lo,hi){if(lo===hi){lo-=1;hi+=1}const span=hi-lo,st=Math.pow(10,Math.floor(Math.log10(span/4)));
+ const s=[1,2,2.5,5,10].map(k=>k*st).find(k=>span/k<=5)||st*10;return {lo:Math.floor(lo/s)*s,hi:Math.ceil(hi/s)*s,step:s}}
+function timeTicks(){const span=t1-t0,hours=[1/6,0.25,0.5,1,2,3,4,6,12,24].find(h=>span/(h*3600e3)<=7)||48;
+ const st=hours*3600e3,first=new Date(t0);first.setMinutes(0,0,0);let t=first.getTime();const out=[];
+ while(t<=t1){if(t>=t0)out.push(t);t+=st}if(out.length<2){out.length=0;out.push(t0,t1)}return out}
+const NS='http://www.w3.org/2000/svg';
+const el=(n,a,p)=>{const e=document.createElementNS(NS,n);for(const k in a)e.setAttribute(k,a[k]);if(p)p.appendChild(e);return e};
+function draw(c){
+ const card=document.createElement('div');card.className='card';
+ card.innerHTML='<h3></h3><div class="legend"></div><div class="tip"></div>';
+ card.querySelector('h3').textContent=c.title+' ('+c.unit+')';
+ const lg=card.querySelector('.legend');
+ if(c.series.length>1)c.series.forEach((s,i)=>{const sp=document.createElement('span');sp.innerHTML='<i></i>';
+   sp.querySelector('i').style.background=css(colors[i]);sp.append(s.name);lg.appendChild(sp)});
+ let vals=[];c.series.forEach(s=>D[s.k].forEach(v=>{if(v!=null)vals.push(v)}));
+ if(!vals.length){return}
+ let lo=Math.min(...vals),hi=Math.max(...vals);
+ if(c.threshold!=null){hi=Math.max(hi,c.threshold);lo=Math.min(lo,c.threshold)}
+ if(c.max!=null){lo=Math.min(0,lo);hi=Math.max(hi,Math.min(c.max,hi))}
+ if(c.unit==='KB/s'||c.unit==='rpm')lo=0;
+ const nk=nice(lo,hi);const y=v=>m.t+(1-(v-nk.lo)/(nk.hi-nk.lo))*(H-m.t-m.b);
+ const svg=el('svg',{viewBox:`0 0 ${W} ${H}`,role:'img','aria-label':c.title});
+ for(let v=nk.lo;v<=nk.hi+1e-9;v+=nk.step){el('line',{x1:m.l,x2:W-m.r,y1:y(v),y2:y(v),stroke:css('--grid'),'stroke-width':1},svg);
+  const tx=el('text',{x:m.l-6,y:y(v)+4,'text-anchor':'end','font-size':11,fill:css('--ink2')},svg);tx.textContent=fmtV(v)}
+ timeTicks().forEach(t=>{const tx=el('text',{x:x(t),y:H-6,'text-anchor':'middle','font-size':11,fill:css('--ink2')},svg);tx.textContent=fmtT(t).slice(-5)});
+ el('line',{x1:m.l,x2:W-m.r,y1:H-m.b,y2:H-m.b,stroke:css('--axis')},svg);
+ P.reboots.forEach(r=>{const t=r.t;if(t<t0||t>t1)return;el('line',{x1:x(t),x2:x(t),y1:m.t,y2:H-m.b,stroke:css(r.s==='crit'?'--crit':r.s==='off'?'--s1':'--ink2'),'stroke-dasharray':'4 4','stroke-width':r.s==='normal'?1:2},svg)});
+ if(c.threshold!=null){el('line',{x1:m.l,x2:W-m.r,y1:y(c.threshold),y2:y(c.threshold),stroke:css('--crit'),'stroke-dasharray':'6 4','stroke-width':1.5},svg);
+  const tl=el('text',{x:W-m.r,y:y(c.threshold)-4,'text-anchor':'end','font-size':11,fill:css('--ink2')},svg);tl.textContent=c.thLabel}
+ c.series.forEach((s,i)=>{let d='',pen=false;D[s.k].forEach((v,j)=>{if(v==null){pen=false;return}
+   d+=(pen?'L':'M')+x(T[j]).toFixed(1)+' '+y(v).toFixed(1);pen=true});
+   el('path',{d,fill:'none',stroke:css(colors[i]),'stroke-width':2,'stroke-linejoin':'round','stroke-linecap':'round'},svg)});
+ const cross=el('line',{y1:m.t,y2:H-m.b,stroke:css('--axis'),'stroke-width':1,visibility:'hidden'},svg);
+ const dots=c.series.map((s,i)=>el('circle',{r:4,fill:css(colors[i]),stroke:css('--surface'),'stroke-width':2,visibility:'hidden'},svg));
+ const hit=el('rect',{x:m.l,y:m.t,width:W-m.l-m.r,height:H-m.t-m.b,fill:'transparent'},svg);
+ const tip=card.querySelector('.tip');
+ function move(ev){const r=svg.getBoundingClientRect();const px=(ev.clientX-r.left)/r.width*W;
+  const tt=t0+(px-m.l)/(W-m.l-m.r)*(t1-t0);let lo2=0,hi2=T.length-1;
+  while(hi2-lo2>1){const mid=(lo2+hi2)>>1;if(T[mid]<tt)lo2=mid;else hi2=mid}
+  const j=Math.abs(T[lo2]-tt)<Math.abs(T[hi2]-tt)?lo2:hi2;
+  cross.setAttribute('x1',x(T[j]));cross.setAttribute('x2',x(T[j]));cross.setAttribute('visibility','visible');
+  let h='<div>'+fmtT(T[j])+'</div>';
+  c.series.forEach((s,i)=>{const v=D[s.k][j];if(v==null){dots[i].setAttribute('visibility','hidden')}
+    else{dots[i].setAttribute('cx',x(T[j]));dots[i].setAttribute('cy',y(v));dots[i].setAttribute('visibility','visible')}
+    h+='<div>'+s.name+': <b>'+fmtV(v)+' '+c.unit+'</b></div>'});
+  tip.innerHTML=h;tip.style.display='block';
+  const cr=card.getBoundingClientRect();let left=ev.clientX-cr.left+14;if(left+tip.offsetWidth>cr.width)left=ev.clientX-cr.left-tip.offsetWidth-14;
+  tip.style.left=left+'px';tip.style.top=(ev.clientY-cr.top-10)+'px'}
+ hit.addEventListener('pointermove',move);
+ hit.addEventListener('pointerleave',()=>{tip.style.display='none';cross.setAttribute('visibility','hidden');dots.forEach(d=>d.setAttribute('visibility','hidden'))});
+ card.appendChild(svg);document.getElementById('charts').appendChild(card)}
+P.charts.forEach(draw);
+})();
+</script></body></html>
+'''
+
+
+def day_report_path(host, day):
+    return LOG_DIR / 'relatorios' / f'relatorio_{host}_{day}.html'
+
+
+def write_report(out, page):
+    out.parent.mkdir(parents=True, exist_ok=True)
+    tmp = out.with_name('.' + out.name + '.tmp')
+    tmp.write_text(page, encoding='utf-8')
+    os.replace(tmp, out)
+
+
+def make_day(host, day):
+    """Relatorio de UM dia (00:00 a 23:59) -> relatorios/relatorio_<host>_<dia>.html"""
+    pts, events, docker = build(host, day, day)
+    out = day_report_path(host, day)
+    write_report(out, render(host, day, day, pts, events, docker))
+    return out, len(pts)
+
+
+def days_with_data(host):
+    days = set()
+    for p in LOG_DIR.glob('sentinela_*.csv'):
+        m = re.search(r'(\d{4}-\d{2}-\d{2})', p.name)
+        if m and f'_{host}_' in p.name:
+            try:
+                days.add(date.fromisoformat(m.group(1)))
+            except ValueError:
+                pass
+    return sorted(days)
+
+
+def pending_days(host, include_today=False):
+    """Dias com leituras cujo relatorio nao existe ou e mais velho que os dados do dia."""
+    out = []
+    for d in days_with_data(host):
+        if d > date.today() or (d == date.today() and not include_today):
+            continue
+        data = [p.stat().st_mtime for p in files_for(host, d) + files_for(host, d, 'eventos')
+                + files_for(host, d + timedelta(days=1), 'eventos')]
+        rep = day_report_path(host, d)
+        if not rep.exists() or (data and max(data) > rep.stat().st_mtime):
+            out.append(d)
+    return out
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Gera relatorio HTML com graficos do sentinela-pi '
+                                             '(um arquivo por dia).')
+    ap.add_argument('--de', help='data inicial AAAA-MM-DD')
+    ap.add_argument('--ate', help='data final AAAA-MM-DD (padrao: hoje)')
+    ap.add_argument('--dias', type=int, default=1, help='ultimos N dias incluindo hoje (padrao 1)')
+    ap.add_argument('--host', default=DEFAULT_HOST, help=f'nome da placa (padrao: {DEFAULT_HOST})')
+    ap.add_argument('--junto', action='store_true', help='todos os dias num relatorio so (em vez de 1 por dia)')
+    ap.add_argument('--saida', help='arquivo .html de saida (implica --junto)')
+    ap.add_argument('--inicio', help='data e hora inicial "AAAA-MM-DD HH:MM[:SS]" (relatorio de um intervalo)')
+    ap.add_argument('--fim', help='data e hora final "AAAA-MM-DD HH:MM[:SS]" (padrao: agora)')
+    ap.add_argument('--pendentes', action='store_true',
+                    help='gera os relatorios diarios que faltam ou estao desatualizados (usado pelo sentinela-pi)')
+    ap.add_argument('--incluir-hoje', action='store_true', help='com --pendentes: inclui o dia de hoje')
+    a = ap.parse_args()
+
+    if a.pendentes:
+        todo = pending_days(a.host, a.incluir_hoje)
+        for d in todo:
+            out, n = make_day(a.host, d)
+            print(f'{d}: {n} leituras. Relatorio: {out}')
+        if not todo:
+            print('Nenhum relatorio diario pendente.')
+        return
+
+    if a.inicio or a.fim:
+        def dt(s):
+            for f in ('%Y-%m-%d %H:%M:%S', '%Y-%m-%d %H:%M', '%Y-%m-%d'):
+                try:
+                    return datetime.strptime(s.strip(), f)
+                except ValueError:
+                    pass
+            sys.exit(f'Data/hora invalida: {s!r}. Use "AAAA-MM-DD HH:MM", ex.: "2026-12-17 06:30"')
+        t1 = dt(a.fim) if a.fim else datetime.now()
+        t0 = dt(a.inicio) if a.inicio else datetime.combine(t1.date(), datetime.min.time())
+        if t0 > t1:
+            t0, t1 = t1, t0
+        pts, events, docker = build(a.host, t0.date(), t1.date(), t0, t1)
+        out = Path(a.saida) if a.saida else (
+            LOG_DIR / 'relatorios' / f'relatorio_{a.host}_periodo_{t0:%Y-%m-%d_%Hh%M}_a_{t1:%Y-%m-%d_%Hh%M}.html')
+        write_report(out, render(a.host, t0.date(), t1.date(), pts, events, docker, t0, t1))
+        print(f'{len(pts)} leituras. Relatorio: {out}')
+        return
+
+    try:
+        d1 = date.fromisoformat(a.ate) if a.ate else date.today()
+        d0 = date.fromisoformat(a.de) if a.de else d1 - timedelta(days=max(1, a.dias) - 1)
+    except ValueError:
+        sys.exit('Data invalida. Use o formato AAAA-MM-DD, ex.: 2026-12-16')
+    if d0 > d1:
+        d0, d1 = d1, d0
+    if a.junto or a.saida:
+        pts, events, docker = build(a.host, d0, d1)
+        out = Path(a.saida) if a.saida else LOG_DIR / 'relatorios' / f'relatorio_{a.host}_{d0}_a_{d1}.html'
+        write_report(out, render(a.host, d0, d1, pts, events, docker))
+        print(f'{len(pts)} leituras. Relatorio: {out}')
+        return
+    for i in range((d1 - d0).days + 1):
+        d = d0 + timedelta(days=i)
+        out, n = make_day(a.host, d)
+        print(f'{d}: {n} leituras. Relatorio: {out}')
+
+if __name__ == '__main__':
+    main()

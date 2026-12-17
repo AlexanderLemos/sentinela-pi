@@ -1,0 +1,43 @@
+[Unit]
+Description=sentinela-pi: monitoramento continuo da Raspberry Pi
+Documentation=https://github.com/AlexanderLemos/sentinela-pi
+After=local-fs.target
+StartLimitIntervalSec=0
+
+[Service]
+Type=notify
+NotifyAccess=main
+User=__USER__
+SupplementaryGroups=__GROUPS__
+EnvironmentFile=-/etc/default/sentinela-pi
+ExecStart=/usr/bin/python3 -u /usr/local/bin/sentinela-pi.py
+Restart=always
+RestartSec=5
+WatchdogSec=90
+TimeoutStartSec=60
+TimeoutStopSec=20
+Nice=10
+
+# Endurecimento: roda como usuario comum, so grava na pasta de logs e nao ganha privilegios.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+ProtectSystem=strict
+ProtectHome=read-only
+ReadWritePaths=__LOG_DIR__
+PrivateTmp=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectClock=yes
+ProtectHostname=yes
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RestrictAddressFamilies=AF_UNIX AF_INET AF_INET6 AF_NETLINK
+SystemCallArchitectures=native
+
+[Install]
+WantedBy=multi-user.target

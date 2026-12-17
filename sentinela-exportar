@@ -1,0 +1,116 @@
+#!/usr/bin/env python3
+"""sentinela-exportar - junta os logs de um periodo (e um relatorio HTML) em um .zip.
+
+Uso:
+  sentinela-exportar                       # hoje -> pendrive (se houver) ou ~/sentinela_logs/exportacoes
+  sentinela-exportar --dias 2              # ontem e hoje (operacao que passou da meia-noite)
+  sentinela-exportar --de 2026-12-01 --ate 2026-12-16
+  sentinela-exportar --destino /media/user/MEUPENDRIVE
+  sentinela-exportar --todos-hosts         # inclui logs de outras placas copiados para esta pasta
+O .zip leva os logs (.txt e .csv) e, na pasta relatorios/, um relatorio HTML por dia (--sem-relatorio tira).
+"""
+import argparse
+import getpass
+import os
+import re
+import shutil
+import socket
+import subprocess
+import sys
+import zipfile
+from datetime import date, datetime, timedelta
+from pathlib import Path
+
+
+def conf_value(name, default):
+    if os.environ.get(name):
+        return os.environ[name]
+    try:
+        for line in Path('/etc/default/sentinela-pi').read_text().splitlines():
+            if line.strip().startswith(name + '='):
+                v = line.split('=', 1)[1].strip()
+                if v:
+                    return v
+    except OSError:
+        pass
+    return default
+
+
+LOG_DIR = Path(conf_value('LOG_DIR', str(Path.home() / 'sentinela_logs')))
+HOST = re.sub(r'[^A-Za-z0-9._-]', '_', socket.gethostname())
+
+
+def find_usb():
+    """Primeiro pendrive/HD externo montado com escrita permitida."""
+    for base in (Path('/media') / getpass.getuser(), Path('/media'), Path('/mnt')):
+        if not base.is_dir():
+            continue
+        for p in sorted(base.iterdir()):
+            if p.is_dir() and os.path.ismount(p) and os.access(p, os.W_OK):
+                return p
+    return None
+
+
+def main():
+    ap = argparse.ArgumentParser(description='Exporta logs do sentinela-pi em .zip')
+    ap.add_argument('--de')
+    ap.add_argument('--ate')
+    ap.add_argument('--dias', type=int, default=1)
+    ap.add_argument('--destino', help='pasta de destino (padrao: pendrive, se houver)')
+    ap.add_argument('--todos-hosts', action='store_true')
+    ap.add_argument('--sem-relatorio', action='store_true')
+    a = ap.parse_args()
+    try:
+        d1 = date.fromisoformat(a.ate) if a.ate else date.today()
+        d0 = date.fromisoformat(a.de) if a.de else d1 - timedelta(days=max(1, a.dias) - 1)
+    except ValueError:
+        sys.exit('Data invalida. Use AAAA-MM-DD.')
+    if d0 > d1:
+        d0, d1 = d1, d0
+
+    files = []
+    for p in sorted(LOG_DIR.glob('sentinela_*')):
+        m = re.search(r'(\d{4}-\d{2}-\d{2})', p.name)
+        if not m or not (d0 <= date.fromisoformat(m.group(1)) <= d1):
+            continue
+        if not a.todos_hosts and f'_{HOST}_' not in p.name:
+            continue
+        files.append(p)
+    if not files:
+        sys.exit(f'Nenhum log entre {d0} e {d1} em {LOG_DIR}')
+
+    reports = []
+    if not a.sem_relatorio:  # um relatorio HTML por dia, atualizado agora
+        tool = shutil.which('sentinela-relatorio') or str(Path(__file__).with_name('sentinela-relatorio'))
+        r = subprocess.run([sys.executable, tool, '--de', str(d0), '--ate', str(d1)], capture_output=True, text=True)
+        if r.returncode == 0:
+            for i in range((d1 - d0).days + 1):
+                rep = LOG_DIR / 'relatorios' / f'relatorio_{HOST}_{d0 + timedelta(days=i)}.html'
+                if rep.exists():
+                    reports.append(rep)
+        else:
+            print('aviso: relatorio HTML nao gerado:', r.stderr.strip()[-300:])
+
+    if a.destino:
+        dest = Path(a.destino)
+    else:
+        usb = find_usb()
+        dest = usb if usb else LOG_DIR / 'exportacoes'
+    dest.mkdir(parents=True, exist_ok=True)
+    name = f'sentinela_{HOST}_{d0}_a_{d1}_{datetime.now():%H%M%S}.zip'
+    out = dest / name
+    with zipfile.ZipFile(out, 'w', zipfile.ZIP_DEFLATED) as z:
+        for p in files:
+            z.write(p, p.name)
+        for rep in reports:
+            z.write(rep, f'relatorios/{rep.name}')
+    os.sync()
+    size = out.stat().st_size / 1024
+    extra = f' + {len(reports)} relatorio(s) HTML (1 por dia)' if reports else ''
+    print(f'{len(files)} arquivo(s){extra} -> {out} ({size:.0f} KB)')
+    if dest != LOG_DIR / 'exportacoes':
+        print('Pode remover o pendrive com seguranca depois de "Ejetar" na area de trabalho.')
+
+
+if __name__ == '__main__':
+    main()

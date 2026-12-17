@@ -1,0 +1,37 @@
+#!/bin/bash
+# Mostra o log de hoje do sentinela-pi ao vivo, com legenda e cabecalho. Sair: Ctrl+C
+# Segue sozinho para o arquivo do dia seguinte a meia-noite (atalho atual.txt).
+LOG_DIR="$( [ -f /etc/default/sentinela-pi ] && . /etc/default/sentinela-pi; echo "${LOG_DIR:-$HOME/sentinela_logs}")"
+F="$LOG_DIR/atual.txt"
+[ -e "$F" ] || { echo "Log nao encontrado: $F"; echo "Servico: $(systemctl is-active sentinela-pi)"; exit 1; }
+FMIN=$(( $(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_min_freq 2>/dev/null || echo 0) / 1000 ))
+FMAX=$(( $(cat /sys/devices/system/cpu/cpu0/cpufreq/cpuinfo_max_freq 2>/dev/null || echo 0) / 1000 ))
+MODEL=$(tr -d '\0' < /proc/device-tree/model 2>/dev/null)
+clear
+cat <<LEG
+$MODEL | $(hostname) | servico: $(systemctl is-active sentinela-pi)
+LEGENDA: UPTIME = tempo ligada (dias hh:mm:ss) | CPU% = uso medio dos nucleos
+         FREQ = MHz agora (${FMIN} = ociosa, ${FMAX} = maxima) | F.MIN = menor frequencia no intervalo (queda = throttling)
+         TEMP = processador agora | T.MAX = maior temperatura no intervalo (lida a cada 1 s)
+         FAN = ventoinha rpm | FONTE = tensao 5V da fonte | SSD = temp. do SSD   (so aparecem se a placa tiver)
+         RAM USADA = usada/total | LEIT/s ESCR/s = disco | REDE RX/s = recebido, TX/s = enviado | B/K/M = bytes/KB/MB
+         WIFI = sinal em dBm (-30 otimo, -67 bom, -80 ruim) ou OFF | ESTADO = OK ou alertas
+LEG
+echo "Arquivo: $(readlink -f "$F")   (Ctrl+C para sair)"
+echo
+grep '^DATA/HORA' "$F" | tail -1
+printf -- '-%.0s' $(seq 1 175); echo
+# segue o arquivo do dia; a cada 5 s confere se o atual.txt passou a apontar para um dia novo
+CUR="$(readlink -f "$F")"; N=15
+trap 'kill $TPID 2>/dev/null; exit 0' INT TERM EXIT
+while true; do
+    tail -n "$N" -F "$CUR" 2>/dev/null > >(grep --line-buffered -v -e '^DATA/HORA' -e '^-----') &
+    TPID=$!
+    while sleep 5; do
+        NEW="$(readlink -f "$F")"
+        [ -n "$NEW" ] && [ "$NEW" != "$CUR" ] && break
+    done
+    sleep 1; kill $TPID 2>/dev/null; wait $TPID 2>/dev/null
+    echo "===== novo arquivo: $(basename "$NEW") ====="
+    CUR="$NEW"; N=+1
+done

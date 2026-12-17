@@ -1,0 +1,29 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  testes:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.11"
+      - name: Ferramentas
+        run: pip install psutil ruff pytest
+      - name: Ruff (Python)
+        run: ruff check . sentinela-relatorio sentinela-exportar
+      - name: ShellCheck (scripts)
+        run: shellcheck -e SC1091 install.sh uninstall.sh sentinela-ao-vivo
+      - name: Testes
+        run: pytest -q
+      - name: Instalador em modo --simular
+        run: bash install.sh --simular
